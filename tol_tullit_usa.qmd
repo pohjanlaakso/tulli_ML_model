@@ -1,0 +1,905 @@
+---
+title: "Tullien vaikutus Yhdysvaltoihin vietyjen tavaroiden kysyntään"
+author: "Tatu Pohjanlaakso"
+execute:
+  warning: false
+  message: false
+format: 
+  html:
+    embed-resources: true
+    code-fold: true
+    code-summary: "Näytä koodi"
+editor: visual
+---
+
+# Data
+
+```{r}
+
+# Asenna paketit:
+# install.packages(c("tidyverse", "devtools"))
+# devtools::install_github("jhuovari/pxwebtools")
+# devtools::install_github("jhuovari/ggcustom")
+# devtools::install_github("pttry/pttdatahaku")
+# devtools::install_github("pttry/ggptt")
+# devtools::install_github("pttry/statfitools")
+# install.packages("mFilter")
+# install.packages'(prophet')
+# install.packages('forecast')
+
+library(tidyverse)
+library(pxwebtools)
+library(ggcustom)
+library(pttdatahaku)
+library(ggptt)
+library(statfitools)
+library(fable)
+library(tsibble)
+library(uljas)
+library(restatapi)
+library(mFilter)
+library(prophet)
+library(forecast)
+```
+
+```{r}
+set_vm()
+```
+
+# Query
+
+```{r}
+tol_query <- list(
+  `Classification of Industries NACE2` = "=ALL",
+  `Time Period` = "=ALL",
+  Flow = 2,
+  Country = c("AA", "US"),
+  Indicators = "V1"
+  )
+
+uljas_tol_data0 <- uljas_data(
+  ifile = "/DATABASE/01 ULKOMAANKAUPPATILASTOT/04 TOL/ULJAS_TOL",
+  classifiers = tol_query
+  )
+
+uljas_tol_data <- 
+  uljas_tol_data0 |> 
+  clean_names() |> 
+  parse_dates(date_format = c(time_period = "ym")) |> 
+  rename(toimiala = "classification_of_industries_nace2") |> 
+  #agg_yearly(na.rm = TRUE) |> # no annual aggregation -> monthly data
+  mutate(toimiala = str_sub(toimiala, 1, 4),
+         toimiala = str_replace(toimiala, " ", ""),
+         toimiala = fct_recode(toimiala, "SSS" = "*A-X"),
+         country = str_sub(country, 1, 2)) |>
+  mutate(values = values / 1000000) |> 
+  spread(country, values) |> 
+  select(time, toimiala, vienti_us = US, vienti = AA)
+```
+
+# Functions
+
+```{r}
+
+# fix date column
+fix_date <- function(freq, tensor, start_year, end_year) {
+  return(
+    axis(1, 
+         at = seq(1, length(tensor), by = freq), 
+         labels = start_year:end_year, 
+         las = 2)
+  )
+}
+
+# Helper function -> moving window
+rolling_sum <- function(data_vector, window_size) {
+  sapply(1:(length(data_vector) - window_size + 1), function(i) {
+    sum(data_vector[i:(i + window_size - 1)])
+  })
+}
+
+# Alternative to HP-filter: (Hamilton, 2017)
+hamilton_filter <- function(y, h = 8, p = 4) {
+  n <- length(y)
+  start_index <- h + p + 1
+  y_lhs <- y[start_index:n]
+  
+  X_rhs <- sapply(0:(p-1), function(j) {
+    lag_index_start <- start_index - h - j
+    lag_index_end <- n - h - j
+    y[lag_index_start:lag_index_end]
+  })
+  
+  X_rhs_with_const <- cbind(1, X_rhs)
+  data_reg <- as.data.frame(X_rhs_with_const)
+  colnames(data_reg) <- c("Constant", paste0("y_lag_", h+0:(p-1)))
+  data_reg$y_t <- y_lhs
+  
+  model <- lm(y_t ~ . - Constant, data = data_reg)
+  residuals <- model$residuals
+  cyclical_component <- c(rep(NA, start_index - 1), residuals)
+  fitted_values <- model$fitted.values
+  trend_component <- c(rep(NA, start_index - 1), fitted_values)
+  
+  list(
+    cyclical = cyclical_component,
+    trend = trend_component,
+    original = y
+  )
+  
+}
+```
+
+# Merchandise exports by annual value
+
+```{r}
+uljas_tol_data_annual <- 
+  uljas_tol_data0 |> 
+  clean_names() |> 
+  parse_dates(date_format = c(time_period = "ym")) |> 
+  rename(toimiala = "classification_of_industries_nace2") |> 
+  agg_yearly(na.rm = TRUE) |>
+  mutate(toimiala = str_sub(toimiala, 1, 4),
+         toimiala = str_replace(toimiala, " ", ""),
+         toimiala = fct_recode(toimiala, "SSS" = "*A-X"),
+         country = str_sub(country, 1, 2)) |>
+  mutate(values = values / 1000000) |> 
+  spread(country, values) |> 
+  select(time, toimiala, vienti_us = US, vienti = AA) |>
+  filter(time %in% "2025-01-01") |>
+  arrange(desc(vienti_us))
+```
+
+```{r}
+names <- c('C28: Muiden koneiden ja laitteiden valmistus',
+           'G46: Tukkukauppa (pl. ajoneuvot)',
+           'C17: Paperin, paperi- ja kartonkituotteiden valmistus',
+           'C26: Tietokoneiden, elektronisten ja optisten tuotteiden valmistus',
+           'C27: Sähkölaitteiden valmistus',
+           'C24: Metallien jalostus',
+           'C20: Kemikaalien ja kemiallisten tuotteiden valmistus',
+           'X00: Yrityksen toimiala tuntematon',
+           'C22: Kumi- ja muovituotteiden valmistus',
+           'C25: Metallituotteiden valmistus (pl. koneet ja laitteet)')
+
+#barplot(uljas_tol_data_annual$vienti_us[2:11], names.arg = names, las = 2)
+barplot(
+  uljas_tol_data_annual$vienti_us[2:11],
+  names.arg = uljas_tol_data_annual$toimiala[2:11], 
+  ylim = c(0,700),
+  main = 'Tavaravienti yhdysvaltoihin (MEUR) v. 2024 ryhmittäin')
+```
+
+# Cyclically adjusted export value (5y median)
+
+```{r}
+uljas_tol_data_median <-
+  uljas_tol_data0 |>
+  clean_names() |>
+  parse_dates(date_format = c(time_period = "ym")) |>
+  rename(toimiala = "classification_of_industries_nace2") |>
+  agg_yearly(na.rm = TRUE) |>
+  mutate(
+    toimiala = str_sub(toimiala, 1, 4),
+    toimiala = str_replace(toimiala, " ", ""),
+    toimiala = fct_recode(toimiala, "SSS" = "*A-X"),
+    country = str_sub(country, 1, 2)
+  ) |>
+  mutate(values = values / 1000000) |>
+  spread(country, values) |>
+  select(time, toimiala, vienti_us = US, vienti = AA) |>
+  mutate(year = lubridate::year(time)) |> # Ensure you have loaded the 'lubridate' package
+  filter(year >= max(year) - 9) |>
+  select(-year) |> # Remove the temporary 'year' column
+  # --------------------------------------------------
+  group_by(toimiala) |>
+  summarise(
+    avg_vienti_us = mean(vienti_us, na.rm = TRUE),
+    avg_vienti = mean(vienti, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  arrange(desc(avg_vienti_us))
+```
+
+```{r}
+barplot(uljas_tol_data_median$avg_vienti_us[2:10], names.arg = uljas_tol_data_median$toimiala[2:10], ylim = c(0, 1000))
+
+# C30: Muiden kulkuneuvojen valmistus (ts. laivat)
+# X00: toimiala tuntematon
+# Vain erien järjestys muuttuu vrt. edellinen pylväskuvaaja
+```
+
+# Kemialliset sekä kumi- ja muoviyritykset
+
+```{r}
+kemia <- 
+  uljas_tol_data |> 
+  filter(toimiala %in% c("C20", 'C22')) |> 
+  group_by(time) |> 
+  summarise(
+    vienti_us_sum = sum(vienti_us, na.rm = TRUE),
+    vienti_sum = sum(vienti, na.rm = TRUE)
+  )
+```
+
+```{r}
+# Kemiateollisuusyritykset plot
+plot.ts(
+  rebase(
+    rolling_sum(
+      kemia$vienti_us_sum, 6), 
+         kemia$time,
+         basevalue = 100, 
+         baseyear = 2015),
+  type = 'l',
+  xlab = 'Vuosineljännes',
+  ylab = 'Index',
+  main = 'Kemiayritysten vienti (2015 = 100)'
+  )
+
+
+lines(
+  rebase(
+    rolling_sum(
+      kemia$vienti_sum-kemia$vienti_us_sum, 6),
+    kemia$time, 
+    basevalue = 100, 
+    baseyear = 2015), 
+  col =2
+  )
+
+legend('topleft', legend=c('USA', 'MUUT'), col = c(1,2), lty = 1, lwd = 1)
+```
+
+```{r}
+
+# LOESS
+kemia$index <- 1:nrow(kemia)
+loess_fit_kemia <- loess(vienti_us_sum ~ index, data = kemia, span = 0.5)
+smoothed_values_kemia <- predict(loess_fit_kemia)
+
+plot.ts(smoothed_values_kemia, type = 'l', ylim = c(10, 60))
+lines(kemia$vienti_us_sum, col = 2)
+
+#hp filter
+hp_filter_kemia <- hpfilter(kemia$vienti_us_sum, freq = 1600)
+plot.ts(hp_filter_kemia$trend, ylim = c (10, 60))
+lines(kemia$vienti_us_sum, col = 2)
+
+# hamilton
+kemia_hamilton <- hamilton_filter(kemia$vienti_us_sum)
+plot.ts(kemia_hamilton$trend, ylim = c(10, 60))
+lines(kemia$vienti_us_sum, col = 2)
+
+# prophet
+df_kemia <- data.frame(ds = kemia$time, y = kemia$vienti_us_sum)
+m_kemia <- prophet(df_kemia)
+
+future_kemia <- make_future_dataframe(m_kemia, periods = 6)
+forecast_kemia <- predict(m_kemia, future_kemia)
+plot.ts(forecast_kemia$trend, ylim = c(10, 60))
+lines(kemia$vienti_us_sum, col = 2)
+
+# all combined
+plot.ts(smoothed_values_kemia, type = 'l', ylim = c(15, 50))
+lines(hp_filter_kemia$trend, col = 2)
+lines(kemia_hamilton$trend, col = 3)
+lines(forecast_kemia$trend, col = 4)
+legend('topleft', legend=c('LOESS', 'HP-FILTER', 'HAMILTON', 'PROPHET'), col = c(1:4), lty = 1, lwd = 1)
+#summary <- 0.4 * smoothed_values_kemia + 0.4 * hp_filter_kemia$trend + 0.1 * #kemia_hamilton$trend + 0.1* tail(forecast_kemia$trend, 6)
+#plot.ts(summary)
+```
+
+# Paperi- ja kartonkiyritykset
+
+```{r}
+paperi <- 
+  uljas_tol_data |> 
+  filter(toimiala %in% c("G46")) |> 
+  group_by(time) |> 
+  summarise(
+    vienti_us_sum = sum(vienti_us, na.rm = TRUE),
+    vienti_sum = sum(vienti, na.rm = TRUE)
+  )
+```
+
+```{r}
+# Metallijalosteet plot
+plot.ts(
+  rebase(
+    rolling_sum(
+      paperi$vienti_us_sum, 6), 
+         paperi$time,
+         basevalue = 100, 
+         baseyear = 2015),
+  type = 'l',
+  xlab = 'Vuosineljännes',
+  ylab = 'Index',
+  main = 'Paperiteollisuusyritysten vienti (2015 = 100)'
+  )
+
+
+lines(
+  rebase(
+    rolling_sum(
+      paperi$vienti_sum-paperi$vienti_us_sum, 6),
+    paperi$time, 
+    basevalue = 100, 
+    baseyear = 2015), 
+  col =2
+  )
+
+legend('topleft', legend=c('USA', 'MUUT'), col = c(1,2), lty = 1, lwd = 1)
+```
+
+```{r}
+# LOESS
+paperi$index <- 1:nrow(paperi)
+loess_fit_paperi <- loess(vienti_us_sum ~ index, data = paperi, span = 0.5)
+smoothed_values_paperi <- predict(loess_fit_paperi)
+
+plot.ts(smoothed_values_paperi, type = 'l', ylim = c(0, 300))
+lines(paperi$vienti_us_sum, col = 2)
+
+#hp filter
+hp_filter_paperi <- hpfilter(paperi$vienti_us_sum, freq = 1600)
+plot.ts(hp_filter_paperi$trend, ylim = c (0, 300))
+lines(paperi$vienti_us_sum, col = 2)
+
+# hamilton
+paperi_hamilton <- hamilton_filter(paperi$vienti_us_sum)
+plot.ts(paperi_hamilton$trend, ylim = c(0, 300))
+lines(paperi$vienti_us_sum, col = 2)
+
+# prophet
+df_paperi <- data.frame(ds = paperi$time, y = paperi$vienti_us_sum)
+m_paperi <- prophet(df_paperi)
+future_paperi <- make_future_dataframe(m_paperi, periods = 6)
+forecast_paperi <- predict(m_paperi, future_paperi)
+plot.ts(forecast_paperi$trend, ylim = c(0, 300))
+lines(paperi$vienti_us_sum, col = 2)
+
+# kaikki
+plot.ts(smoothed_values_paperi, type = 'l', ylim = c(0, 150))
+lines(hp_filter_paperi$trend, col = 2)
+#lines(paperi_hamilton$trend, col = 3)
+lines(forecast_paperi$trend, col = 4)
+legend('topleft', legend=c('LOESS', 'HP-FILTER', 'HAMILTON', 'PROPHET'), col = c(1:4), lty = 1, lwd = 1)
+```
+
+# Tuntemattoman toimialan yritysten vienti
+
+```{r}
+tuntematon <- 
+  uljas_tol_data |> 
+  filter(toimiala %in% c("X00")) |> 
+  group_by(time) |> 
+  summarise(
+    vienti_us_sum = sum(vienti_us, na.rm = TRUE),
+    vienti_sum = sum(vienti, na.rm = TRUE)
+  )
+
+```
+
+```{r}
+plot.ts(
+  rebase(
+    rolling_sum(
+      tuntematon$vienti_us_sum, 6), 
+         tuntematon$time,
+         basevalue = 100, 
+         baseyear = 2015),
+  type = 'l',
+  xlab = 'Vuosineljännes',
+  ylab = 'Index',
+  main = 'Yrityksen toimiala: tuntematon (X00) vienti (2015 = 100)'
+  )
+
+
+lines(
+  rebase(
+    rolling_sum(
+      tuntematon$vienti_sum-tuntematon$vienti_us_sum, 6),
+    tuntematon$time, 
+    basevalue = 100, 
+    baseyear = 2015), 
+  col =2
+  )
+
+legend('topleft', legend=c('USA', 'MUUT'), col = c(1,2), lty = 1, lwd = 1)
+```
+
+# Metallijalosteita vievät yritykset
+
+```{r}
+# Metallijalosteet query
+metallijalosteet <- 
+  uljas_tol_data |> 
+  filter(toimiala %in% c("C24", 'C25')) |> 
+  group_by(time) |> 
+  summarise(
+    vienti_us_sum = sum(vienti_us, na.rm = TRUE),
+    vienti_sum = sum(vienti, na.rm = TRUE)
+  )
+```
+
+```{r}
+# Metallijalosteet plot
+plot.ts(
+  rebase(
+    rolling_sum(
+      metallijalosteet$vienti_us_sum, 6), 
+         metallijalosteet$time,
+         basevalue = 100, 
+         baseyear = 2015),
+  type = 'l',
+  xlab = 'Vuosineljännes',
+  ylab = 'Index',
+  main = 'Metalliteollisuuden yritysten vienti (2015 = 100)'
+  )
+
+
+lines(
+  rebase(
+    rolling_sum(
+      metallijalosteet$vienti_sum-metallijalosteet$vienti_us_sum, 6),
+    metallijalosteet$time, 
+    basevalue = 100, 
+    baseyear = 2015), 
+  col =2
+  )
+
+legend('topleft', legend=c('USA', 'MUUT'), col = c(1,2), lty = 1, lwd = 1)
+```
+
+```{r}
+# LOESS
+metallijalosteet$index <- 1:nrow(metallijalosteet)
+loess_fit_metallijalosteet <- loess(vienti_us_sum ~ index, data = metallijalosteet, span = 0.5)
+smoothed_values_metallijalosteet <- predict(loess_fit_metallijalosteet)
+
+plot.ts(smoothed_values_metallijalosteet, type = 'l', ylim = c(0, 100))
+lines(metallijalosteet$vienti_us_sum, col = 2)
+
+#hp filter
+hp_filter_metallijalosteet <- hpfilter(metallijalosteet$vienti_us_sum, freq = 1600)
+plot.ts(hp_filter_metallijalosteet$trend, ylim = c (0, 100))
+lines(metallijalosteet$vienti_us_sum, col = 2)
+
+# hamilton
+metallijalosteet_hamilton <- hamilton_filter(metallijalosteet$vienti_us_sum)
+plot.ts(metallijalosteet_hamilton$trend, ylim = c(0, 100))
+lines(metallijalosteet$vienti_us_sum, col = 2)
+
+# prophet
+df_metallijalosteet <- data.frame(ds = metallijalosteet$time, y = metallijalosteet$vienti_us_sum)
+m_metallijalosteet <- prophet(df_metallijalosteet)
+future_metallijalosteet <- make_future_dataframe(m_metallijalosteet, periods = 6)
+forecast_metallijalosteet <- predict(m_metallijalosteet, future_metallijalosteet)
+plot.ts(forecast_metallijalosteet$trend, ylim = c(0, 100))
+lines(metallijalosteet$vienti_us_sum, col = 2)
+
+# kaikki
+plot.ts(smoothed_values_metallijalosteet, type = 'l', ylim = c(0, 100))
+lines(hp_filter_metallijalosteet$trend, col = 2)
+#lines(paperi_hamilton$trend, col = 3)
+lines(forecast_metallijalosteet$trend, col = 4)
+legend('topleft', legend=c('LOESS', 'HP-FILTER', 'HAMILTON', 'PROPHET'), col = c(1:4), lty = 1, lwd = 1)
+```
+
+# Laitteet
+
+```{r}
+laitteet <- 
+  uljas_tol_data |> 
+  filter(toimiala %in% c("C26", 'C27', 'C28', 'C29')) |> #C30 sekoittaa (laivat) 
+  group_by(time) |> 
+  summarise(
+    vienti_us_sum = sum(vienti_us, na.rm = TRUE),
+    vienti_sum = sum(vienti, na.rm = TRUE)
+  )
+```
+
+```{r}
+plot.ts(
+  rebase(
+    rolling_sum(
+      laitteet$vienti_us_sum, 6),
+    laitteet$time,
+    basevalue = 100,
+    baseyear = 2015),
+  xlab = 'Vuosineljännes',
+  ylab = 'Index',
+  main = 'Laitteiden vienti yritysten toimiala (2015 = 100)'
+  )
+
+lines(
+  rebase(
+    rolling_sum(
+      laitteet$vienti_sum-laitteet$vienti_us_sum, 6), 
+    metallijalosteet$time, 
+    basevalue = 100, 
+    baseyear = 2015), 
+  col = 2
+  )
+
+legend('topleft', legend=c('USA', 'MUUT'), col = c(1,2), lty = 1, lwd = 1)
+```
+
+```{r}
+# LOESS
+laitteet$index <- 1:nrow(laitteet)
+loess_fit_laitteet <- loess(vienti_us_sum ~ index, data = laitteet, span = 0.5)
+smoothed_values_laitteet <- predict(loess_fit_laitteet)
+
+plot.ts(smoothed_values_laitteet, type = 'l', ylim = c(0, 300))
+lines(laitteet$vienti_us_sum, col = 2)
+
+#hp filter
+hp_filter_laitteet <- hpfilter(laitteet$vienti_us_sum, freq = 1600)
+plot.ts(hp_filter_laitteet$trend, ylim = c (0, 300))
+lines(laitteet$vienti_us_sum, col = 2)
+
+# hamilton
+laitteet_hamilton <- hamilton_filter(laitteet$vienti_us_sum)
+plot.ts(laitteet_hamilton$trend, ylim = c(0, 300))
+lines(laitteet$vienti_us_sum, col = 2)
+
+# prophet
+df_laitteet <- data.frame(ds = laitteet$time, y = laitteet$vienti_us_sum)
+m_laitteet <- prophet(df_laitteet)
+future_laitteet <- make_future_dataframe(m_laitteet, periods = 6)
+forecast_laitteet <- predict(m_laitteet, future_laitteet)
+plot.ts(forecast_laitteet$trend, ylim = c(0, 300))
+lines(laitteet$vienti_us_sum, col = 2)
+
+# kaikki
+plot.ts(smoothed_values_laitteet, type = 'l', ylim = c(0, 300), xaxt = 'n')
+fix_date(12, smoothed_values_laitteet, 2008, 2025)
+
+lines(hp_filter_laitteet$trend, col = 2)
+#lines(paperi_hamilton$trend, col = 3)
+lines(forecast_laitteet$trend, col = 4)
+legend('topleft', legend=c('LOESS', 'HP-FILTER', 'HAMILTON', 'PROPHET'), col = c(1:4), lty = 1, lwd = 1)
+abline (v=160, h=0, lty = 1, lwd = 1, col = 1)
+text(162, 300, "structural break", adj = 0)
+
+```
+
+# Palvelukauppaan luokiteltavien tavaroiden vienti
+
+```{r}
+palvelutavarat <- 
+  uljas_tol_data |> 
+  filter(toimiala %in% c("C33", 'C35', 'C36', 'C37', 'C38', 'C39')) |> #C30 sekoittaa (laivat) 
+  group_by(time) |> 
+  summarise(
+    vienti_us_sum = sum(vienti_us, na.rm = TRUE),
+    vienti_sum = sum(vienti, na.rm = TRUE)
+  )
+```
+
+```{r}
+plot.ts(
+  rebase(
+    rolling_sum(palvelutavarat$vienti_us_sum, 6), 
+    laitteet$time, 
+    basevalue = 100, 
+    baseyear = 2015), 
+  xlab = '',
+  ylab = '',
+  main = 'Palvelukauppaan luokiteltujen tavaroiden vienti'
+  )
+
+
+lines(
+  rebase(
+    rolling_sum(palvelutavarat$vienti_sum-palvelutavarat$vienti_us_sum, 6), 
+    metallijalosteet$time, 
+    basevalue = 100, 
+    baseyear = 2015), 
+  col = 2
+  )
+
+legend('topleft', legend=c('USA', 'MUUT'), col = c(1,2), lty = 1, lwd = 1)
+```
+
+# Kaatoluokka: kaikki
+
+```{r}
+# kaatoluokka: kaikki muut vs. erät (kuinka suuri osuus koneista, metalleista ja palvelutavaroista kattaa % tavarakaupasta)
+kaikki <- 
+  uljas_tol_data |> 
+  filter(toimiala %in% c("SSS")) |> 
+  group_by(time) |> 
+  summarise(
+    vienti_us_sum = sum(vienti_us, na.rm = TRUE),
+    vienti_sum = sum(vienti, na.rm = TRUE)
+  )
+
+laivat <- 
+  uljas_tol_data |> 
+  filter(toimiala %in% c("C30")) |> 
+  group_by(time) |> 
+  summarise(
+    vienti_us_sum = sum(vienti_us, na.rm = TRUE),
+    vienti_sum = sum(vienti, na.rm = TRUE)
+  )
+
+```
+
+```{r}
+plot.ts(
+  rebase(
+    rolling_sum(kaikki$vienti_us_sum-laivat$vienti_us_sum, 6), 
+    kaikki$time, 
+    basevalue = 100, 
+    baseyear = 2015), 
+  xlab = 'Vuosineljännes',
+  ylab = 'Indeksi',
+  main = 'Tavaroiden vienti pl. laivat (USA v. maailma) 2015 = 100'
+  )
+
+
+lines(
+  rebase(
+    rolling_sum(kaikki$vienti_sum-kaikki$vienti_us_sum-laivat$vienti_sum, 6), 
+    kaikki$time, 
+    basevalue = 100, 
+    baseyear = 2015), 
+  col = 2
+  )
+
+legend('topleft', legend=c('USA', 'MUUT'), col = c(1,2), lty = 1, lwd = 1)
+```
+
+```{r}
+#plot.ts(
+#  rolling_sum(kaikki$vienti_us_sum - laivat$vienti_us_sum, 6), 
+#  kaikki$time[-c(1:5)], 
+#  xlab = 'Vuosineljännes',
+#  ylab = 'Indeksi',
+#  main = 'Tavaroiden vienti pl. laivat (USA v. maailma) 2015 = 100'
+#  )
+
+
+#lines(
+#  rebase(
+#    rolling_sum(kaikki$vienti_sum-kaikki$vienti_us_sum-laivat$vienti_sum, 6), 
+#    kaikki$time, 
+#    basevalue = 100, 
+#    baseyear = 2015), 
+#  col = 2
+#  )
+
+#legend('topleft', legend=c('USA', 'MUUT'), col = c(1,2), lty = 1, lwd = 1)
+```
+
+# Toimialakohtainen osuus viennistä
+
+```{r}
+
+kaatoluokka <- kaikki$vienti_us_sum - metallijalosteet$vienti_us_sum - laitteet$vienti_us_sum - palvelutavarat$vienti_us_sum
+
+
+plot.ts(kaatoluokka/kaikki$vienti_us_sum)
+plot.ts((kaatoluokka-laivat$vienti_us_sum)/kaikki$vienti_us_sum) # kaatoluokka ilman laivoja ~50% viennistä
+plot.ts(laitteet$vienti_us_sum/kaikki$vienti_us_sum) # laitteet ~30% viennistä
+plot.ts(laivat$vienti_us_sum/kaikki$vienti_us_sum) # laivoissa suuret piikit
+plot.ts(metallijalosteet$vienti_us_sum/kaikki$vienti_us_sum) # metallijalosteet ~10% viennistä
+plot.ts(palvelutavarat$vienti_us_sum/kaikki$vienti_us_sum) # pieni, mutta tullien myötä kasvava erä?
+plot.ts((laitteet$vienti_us_sum+metallijalosteet$vienti_us_sum)/kaikki$vienti_us_sum) # laitteet ja metallijalosteet ~40 % viennistä
+
+```
+
+# Tasoitus: LOESS ja HP-suodatin
+
+```{r}
+# laitteet ja tasoitus: LOESS & HP-filter
+
+laitteet$index <- 1:nrow(laitteet)
+loess_fit <- loess(vienti_us_sum ~ index, data = laitteet, span = 0.5)
+smoothed_values <- predict(loess_fit)
+
+plot.ts(smoothed_values, type ='l', ylim = c(0,300))
+lines(laitteet$vienti_us_sum, col = 2)
+
+hp_filter_laitteet <- hpfilter(laitteet$vienti_us_sum, freq = 1600)
+plot.ts(laitteet$vienti_us_sum, col = 2, ylim = c(0,300))
+lines(hp_filter_laitteet$trend, col = 1)
+
+tick_indices <- seq(from = 1, to = nrow(laitteet), by = 12)
+tick_labels <- format(laitteet$time, '%Y-%m-%d')
+
+# Hodrick-Prescott suodatin
+```
+
+# Tasoitus: Hamilton suodatin
+
+```{r}
+# Alternative: (Hamilton 2017)
+hamilton_filter <- function(y, h = 8, p = 4) {
+  n <- length(y)
+  start_index <- h + p + 1
+  y_lhs <- y[start_index:n]
+  
+  X_rhs <- sapply(0:(p-1), function(j) {
+    lag_index_start <- start_index - h - j
+    lag_index_end <- n - h - j
+    y[lag_index_start:lag_index_end]
+  })
+  
+  X_rhs_with_const <- cbind(1, X_rhs)
+  data_reg <- as.data.frame(X_rhs_with_const)
+  colnames(data_reg) <- c("Constant", paste0("y_lag_", h+0:(p-1)))
+  data_reg$y_t <- y_lhs
+  
+  model <- lm(y_t ~ . - Constant, data = data_reg)
+  residuals <- model$residuals
+  cyclical_component <- c(rep(NA, start_index - 1), residuals)
+  fitted_values <- model$fitted.values
+  trend_component <- c(rep(NA, start_index - 1), fitted_values)
+  
+  list(
+    cyclical = cyclical_component,
+    trend = trend_component,
+    original = y
+  )
+  
+}
+```
+
+```{r}
+laitteet_hamilton <- hamilton_filter(laitteet$vienti_us_sum)
+plot.ts(laitteet_hamilton$trend, ylim = c(0,250))
+lines(laitteet_hamilton$original, col = 2)
+```
+
+# Prophet (Meta)
+
+```{r}
+df <- data.frame(ds = laitteet$time, y = laitteet$vienti_us_sum)
+m <- prophet(df)
+```
+
+```{r}
+future <- make_future_dataframe(m, periods = 6)
+forecast <- predict(m, future)
+head(forecast)
+```
+
+```{r}
+plot.ts(forecast$trend)
+lines(forecast$yearly, col = 2)
+prophet_plot_components(m, forecast)
+```
+
+```{r}
+plot.ts(smoothed_values, type ='l', ylim = c(0,300), xaxt = 'n',
+        main ='Kone- ja laiteteollisuuden yritysten USA-vienti, trendi',
+        xlab = 'Trendi',
+        ylab = 'Aika')
+axis(1, at = seq(1, length(smoothed_values), by = 12), labels = 2008:2025, las = 2)
+
+lines(hp_filter_laitteet$trend, col = 2)
+lines(laitteet_hamilton$trend, col = 3)
+lines(forecast$trend, col = 4)
+abline (v=160, h=0, lty = 1, lwd = 1, col = 1)
+text(162, 300, "structural break", adj = 0)
+legend('topleft', legend=c('LOESS', 'HP-FILTER', 'HAMILTON', 'PROPHET'), col = c(1:4), lty = 1, lwd = 1)
+
+
+```
+
+# Fourier (same as Prophet)
+
+```{r}
+
+```
+
+# Lasso regression
+
+```{r}
+tol_pivot <- uljas_tol_data[,1:3] %>%
+  pivot_wider(
+    names_from = toimiala,
+    values_from = vienti_us
+  )
+
+head(tol_pivot)
+plot.ts(tol_pivot$SSS)
+
+tol_pivot[is.na(tol_pivot)] <- 0
+plot.ts(tol_pivot$A02)
+
+tol_pivot <- as.data.frame(diff(as.matrix(tol_pivot[,-1])))
+
+tol_pivot <- tol_pivot[160:209,]
+
+#remove <- c('A03', 'B05', 'B06', 'B07', 'B08', 'B09', 'C12', 'C19', 'C21', 'D35', 'E36', 'E37', 'E39', 'J59', 'J60', 'J63', 'K65', 'K66', 'M69')
+#tol_pivot_cleaned <- tol_pivot[, setdiff(names(tol_pivot), remove)]
+#tol_pivot_cleaned <- na.omit(tol_pivot_cleaned)
+```
+
+```{r}
+library(glmnet)
+Y <- tol_pivot$SSS
+X <- tol_pivot[,-1]
+
+lasso_model <- glmnet(x = X, y = Y, alpha = 1, family = 'gaussian')
+plot(lasso_model, xvar = 'lambda', label = T, main = 'Lasso')
+
+ridge_model <- glmnet(x = X, y = Y, alpha = 0, family = 'gaussian')
+plot(ridge_model, xvar = 'lambda', label = T, main = 'Ridge')
+
+elastic_net <- glmnet(x = X, y = Y, alpha = 0.1, family = 'gaussian')
+plot(elastic_net, xvar = 'lambda', label = T, main = 'Elastic Net')
+```
+
+```{r}
+Y <- tol_pivot$SSS
+#X <- as.matrix(tol_pivot[,-(1:2)])
+X <- as.matrix(tol_pivot[,-1])
+
+
+cv_lasso <- cv.glmnet(x = X, y = Y, alpha = 1, nfolds = 10)
+plot(cv_lasso, main = 'Lasso')
+
+cv_ridge <- cv.glmnet(x = X, y = Y, alpha = 0, nfolds = 10)
+plot(cv_ridge, main = 'Ridge')
+
+cv_elastic <- cv.glmnet(x = X, y = Y, alpha = 0.1, nfolds = 10)
+plot(cv_elastic, main = 'Elastic Net')
+```
+
+```{r}
+cat("--- Results for Lasso Model Coefficients ---\n")
+optimal_lambda_lasso <- cv_lasso$lambda.1se
+final_coefficients_lasso <- coef(cv_lasso, s = optimal_lambda_lasso)
+print(final_coefficients_lasso[final_coefficients_lasso[, 1] != 0, ])
+```
+
+```{r}
+cat("--- Results for Ridge Model Coefficients ---\n")
+optimal_lambda_ridge <- cv_ridge$lambda.1se
+final_coefficients_ridge <- coef(cv_ridge, s = optimal_lambda_ridge)
+print(final_coefficients_ridge[final_coefficients_ridge[, 1] != 0, ])
+```
+
+```{r}
+cat("--- Results for Elastic Net Model Coefficients ---\n")
+optimal_lambda_elastic <- cv_elastic$lambda.1se
+final_coefficients_elastic <- coef(cv_elastic, s = optimal_lambda_elastic)
+print(final_coefficients_elastic[final_coefficients_elastic[, 1] != 0, ])
+```
+
+```{r}
+X_train <- X
+X_future <- matrix(rep(colMeans(X_train), each = 5), nrow = 5)
+
+predictions <- predict(
+  elastic_net,
+  newx = X_future,
+  s = optimal_lambda_elastic,
+  type = 'response'
+)
+
+print(head(predictions))
+```
+
+```{r}
+# 1. Combine the data into a single data frame
+# Assume your original data frame 'df' contains the 'time' column
+# and you have an estimate for the predicted time points
+
+# Create a data frame for the actual data
+actual_data <- data.frame(Time = uljas_tol_data[160:209,] , Value = Y, Type = "Actual")
+
+# Create a data frame for the predicted data
+predicted_data <- data.frame(Time = uljas_tol_data[160:209,], Value = predictions, Type = "Predicted")
+
+# Combine them (and potentially some overlap if you were predicting in-sample)
+#plot_data <- rbind(actual_data, predicted_data)
+```
+
+# Structural Break Detection
